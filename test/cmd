@@ -1,0 +1,3 @@
+#!/bin/busybox ash
+# Stands in for Android's "cmd", which the helper uses to vibrate.
+echo "$*" >> /tmp/vib

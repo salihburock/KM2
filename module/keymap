@@ -1,0 +1,382 @@
+#!/system/bin/sh
+# SPDX-License-Identifier: GPL-2.0
+# keymap - configure the in-kernel volume key remapper. Run "keymap help".
+
+MOD=${KEYMAP_MOD:-/data/adb/modules/keymap}
+D=${KEYMAP_DIR:-/data/adb/keymap}
+DEV=${KEYMAP_DEV:-/dev/keymap}
+STATS=${KEYMAP_STATS:-/sys/class/misc/keymap/stats}
+CONF=$D/keymap.conf
+
+# Everything in here ends up being run by root.
+umask 077
+
+die() { echo "keymap: $*" >&2; exit 1; }
+loaded() { [ -e "$STATS" ]; }
+log() { echo "[$(date '+%m-%d %H:%M:%S')] $*" >> "$D/keymap.log"; }
+
+# trim STRING -> $T
+trim() {
+  T=${1#"${1%%[![:space:]]*}"}
+  T=${T%"${T##*[![:space:]]}"}
+}
+
+keycode() {
+  case $1 in
+    volume_up) K=115 ;; volume_down) K=114 ;; mute) K=113 ;; home) K=172 ;;
+    back) K=158 ;; recents) K=580 ;; play_pause) K=164 ;; next) K=163 ;;
+    previous) K=165 ;; stop) K=166 ;; camera) K=212 ;; search) K=217 ;;
+    screenshot) K=99 ;; sleep) K=142 ;; wake) K=143 ;;
+    brightness_down) K=224 ;; brightness_up) K=225 ;;
+    voice_assist) K=582 ;; assist) K=583 ;;
+    *) return 1 ;;
+  esac
+}
+
+number() { case $1 in ''|*[!0-9]*|??????*) return 1 ;; esac; }
+
+# compile CONF OUTDIR LAST: check CONF, write OUTDIR/{kernel,enabled,vibrate_ms,run/N},
+# numbering the commands from LAST + 1
+compile() {
+  n=0 id=$3 enabled=1 vib=0
+  mkdir -p "$2/run" || return 1
+  : > "$2/maps"
+  hold=400 double=300 torch="50 200"
+  while IFS= read -r line || [ -n "$line" ]; do
+    n=$((n + 1))
+    trim "$line"; line=$T
+    case $line in
+      ''|'#'*) continue ;;
+      *=*) ;;
+      *) echo "line $n: expected \"name = value\"" >&2; return 1 ;;
+    esac
+    trim "${line%%=*}"; name=$T
+    trim "${line#*=}"; value=$T
+    case $name in
+      enabled)
+        case $value in yes) enabled=1 ;; no) enabled=0 ;;
+          *) echo "line $n: enabled must be yes or no" >&2; return 1 ;; esac ;;
+      hold_ms)
+        number "$value" && [ "$value" -ge 100 ] && [ "$value" -le 3000 ] ||
+          { echo "line $n: hold_ms must be 100-3000" >&2; return 1; }
+        hold=$value ;;
+      double_ms)
+        number "$value" && [ "$value" -ge 100 ] && [ "$value" -le 1000 ] ||
+          { echo "line $n: double_ms must be 100-1000" >&2; return 1; }
+        double=$value ;;
+      vibrate_ms)
+        number "$value" && [ "$value" -le 500 ] ||
+          { echo "line $n: vibrate_ms must be 0-500" >&2; return 1; }
+        vib=$value ;;
+      torch)
+        a=${value%% *} b=${value##* }
+        number "$a" && number "$b" && [ "$a" -le 255 ] && [ "$b" -le 255 ] ||
+          { echo "line $n: torch needs two numbers, 0-255" >&2; return 1; }
+        torch="$a $b" ;;
+      volup.*|voldown.*)
+        case $name in volup.*) code=115 ;; *) code=114 ;; esac
+        gesture=${name#*.} when=on
+        case $gesture in *.*) when=${gesture#*.} gesture=${gesture%%.*} ;; esac
+        case $gesture in tap|double|hold) ;;
+          *) echo "line $n: gesture must be tap, double or hold" >&2; return 1 ;; esac
+        case $when in on|off|any) ;;
+          *) echo "line $n: \"$name\" must end in .on, .off or .any" >&2; return 1 ;; esac
+        case $value in
+          torch|none|default) action=$value ;;
+          'key '*)
+            trim "${value#key }"
+            keycode "$T" || { echo "line $n: unknown key name \"$T\"" >&2; return 1; }
+            action="key $K" ;;
+          'run '*)
+            id=$((id + 1))
+            trim "${value#run }"
+            case $T in */sdcard*|*/storage/*|*/data/media/*)
+              echo "warning, line $n: this runs as root, but any app with file access can change what is on /sdcard. Keep scripts in $D/scripts" >&2 ;;
+            esac
+            printf '%s\n' "$T" > "$2/run/$id"
+            action="run $id" ;;
+          'termux '*)
+            # Goes in through stdin, so quotes and commas need no escaping.
+            id=$((id + 1))
+            trim "${value#termux }"
+            printf '%s\n' "$T" > "$2/run/$id.termux"
+            cat > "$2/run/$id" <<TX
+am startservice --user 0 -n com.termux/com.termux.app.RunCommandService -a com.termux.RUN_COMMAND \\
+  --es com.termux.RUN_COMMAND_PATH /data/data/com.termux/files/usr/bin/bash --esa com.termux.RUN_COMMAND_ARGUMENTS -l \\
+  --ez com.termux.RUN_COMMAND_BACKGROUND true --es com.termux.RUN_COMMAND_STDIN "\$(cat "\$0.termux")"
+TX
+            action="run $id" ;;
+          *) echo "line $n: unknown action \"$value\"" >&2; return 1 ;;
+        esac
+        echo "map $code $gesture $when $action" >> "$2/maps" ;;
+      *) echo "line $n: unknown setting \"$name\"" >&2; return 1 ;;
+    esac
+  done < "$1"
+  {
+    echo "config"
+    echo "hold_ms $hold"
+    echo "double_ms $double"
+    echo "torch $torch"
+    [ "$vib" -gt 0 ] && echo "vibrate 1" || echo "vibrate 0"
+    cat "$2/maps"
+  } > "$2/kernel"
+  rm -f "$2/maps"
+  echo $enabled > "$2/enabled"
+  echo "$vib" > "$2/vibrate_ms"
+}
+
+# Check a config file; if the driver is loaded, switch to it.
+use() {
+  rm -rf "$D/new"
+  mkdir -p "$D/active/run"
+  # Commands get numbers that the running config does not use. A press that is
+  # still on its way during the switch then runs the old command or nothing,
+  # never a different one. The old files stay until the next change.
+  last=0
+  for f in "$D"/active/run/*; do
+    [ -e "$f" ] || continue
+    r=${f##*/}; r=${r%.termux}
+    if grep -q " run $r\$" "$D/active/kernel" 2>/dev/null; then
+      [ "$r" -gt $last ] && last=$r
+    else
+      rm -f "$f"
+    fi
+  done
+  [ $last -gt 900 ] && last=0
+  compile "$1" "$D/new" $last || { rm -rf "$D/new"; return 1; }
+  for f in "$D"/new/run/*; do
+    [ -e "$f" ] && mv "$f" "$D/active/run/"
+  done
+  if loaded; then
+    # One write is one request, so the file must go out in one piece.
+    dd if="$D/new/kernel" of="$DEV" bs=4096 2>/dev/null ||
+      { rm -rf "$D/new"; echo "the driver refused this config" >&2; return 1; }
+    echo "enable $(cat "$D/new/enabled")" > "$DEV"
+  fi
+  mv "$D/new/kernel" "$D/new/enabled" "$D/new/vibrate_ms" "$D/active/"
+  rm -rf "$D/new"
+}
+
+# replace CONF with FILE only if it is valid
+install_conf() {
+  use "$1" || { rm -f "$1"; return 1; }
+  chmod 600 "$1"
+  mv "$1" "$CONF"
+}
+
+# set_line NAME VALUE: change or add one setting, keep everything else as is
+set_line() {
+  found=0
+  : > "$D/edit"
+  while IFS= read -r line || [ -n "$line" ]; do
+    trim "${line%%=*}"
+    if [ "$T" = "$1" ]; then
+      case $line in
+        *=*)
+          [ $found = 0 ] && printf '%s\n' "$1 = $2" >> "$D/edit"
+          found=1
+          continue ;;
+      esac
+    fi
+    printf '%s\n' "$line" >> "$D/edit"
+  done < "$CONF"
+  [ $found = 1 ] || printf '%s\n' "$1 = $2" >> "$D/edit"
+  install_conf "$D/edit"
+}
+
+daemon_pids() {
+  for p in $(cat "$D/daemon.pid" 2>/dev/null); do
+    grep -q keymapd "/proc/$p/cmdline" 2>/dev/null && echo "$p"
+  done
+}
+
+start() {
+  [ -e /proc/modules ] || die "this kernel cannot load modules; the keymap kernel is not flashed"
+  if ! loaded; then
+    # Optional module parameters, for example: buttons=gpio-keys,pmic-keys
+    # shellcheck disable=SC2046
+    insmod "$MOD/keymap.ko" $(cat "$D/driver.params" 2>/dev/null) || die "loading keymap.ko failed, see: dmesg | grep keymap"
+    i=0
+    while [ ! -e "$DEV" ] && [ $i -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
+    [ -e "$DEV" ] || die "$DEV did not appear"
+  fi
+  use "$CONF" || { log "config not applied"; echo "keymap: config not applied" >&2; }
+  if [ -z "$(daemon_pids)" ]; then
+    PATH=/system/bin:/system/xbin:/data/adb/ksu/bin:$PATH "$MOD/keymapd" "$D" "$DEV" </dev/null >/dev/null 2>&1 &
+    sleep 0.3
+    [ -n "$(daemon_pids)" ] || { log "helper did not start"; echo "keymap: the helper did not start" >&2; }
+  fi
+  log "started"
+}
+
+stop() {
+  # The daemon keeps the device open, so it has to go first.
+  for p in $(daemon_pids); do kill "$p"; done
+  rm -f "$D/daemon.pid"
+  loaded || return 0
+  sleep 0.2
+  rmmod keymap && log "stopped"
+}
+
+stat_of() { sed -n "s/^$1 //p" "$STATS"; }
+
+# Android's shell calculates with 32 bits, so nanoseconds are cut to
+# microseconds as text before any maths.
+us_of() { T=$(stat_of "$1"); T=${T%???}; echo "${T:-0}"; }
+
+# usage PID... -> CPU ticks (own + finished children), age in s, memory in kB
+# including what was swapped out
+usage() {
+  ticks=0 mem=0 age=0
+  for p in "$@"; do
+    s=$(cat "/proc/$p/stat" 2>/dev/null) || continue
+    set -- ${s##*) }
+    ticks=$((ticks + ${12} + ${13} + ${14} + ${15}))
+    up=$(cat /proc/uptime); up=${up%%.*}
+    a=$((up - ${20} / 100)); [ $a -gt $age ] && age=$a
+    for m in $(sed -n 's/^\(Swap\)\{0,1\}Pss: *\([0-9]*\).*/\2/p' "/proc/$p/smaps_rollup" 2>/dev/null); do
+      mem=$((mem + m))
+    done
+  done
+}
+
+rate() {
+  if [ $age -ge 600 ]; then echo "= $((ticks * 600 / (age / 60))) ms per hour"
+  else echo "(too early for an hourly rate)"; fi
+}
+
+# compare [PACKAGE]: next to another app, Button Mapper by default
+compare() {
+  app=${1:-flar2.homebutton}
+  bm=$(pidof "$app")
+  [ "$app" = flar2.homebutton ] && app="Button Mapper"
+  if [ -n "$bm" ]; then
+    # shellcheck disable=SC2086
+    usage $bm
+    echo "$app"
+    echo "  CPU:     $((ticks * 10)) ms over $((age / 60)) min $(rate)"
+    echo "  memory:  $mem kB"
+  else
+    echo "$app is not running"
+  fi
+  loaded || { echo "Keymap is not loaded"; return; }
+  us=$(us_of filter_total_ns) ev=$(stat_of events) t=$(stat_of torch_toggles)
+  # The helper and its children share one process group.
+  d=$(daemon_pids)
+  # shellcheck disable=SC2046
+  usage $(ps -A -o pid,pgid | while read -r p g; do [ "$g" = "$d" ] && echo "$p"; done)
+  echo "Keymap"
+  echo "  CPU:     $((ticks * 10)) ms in the helper over $((age / 60)) min $(rate)"
+  echo "           + $us us in the kernel for $ev key events"
+  echo "  memory:  $mem kB in the helper"
+  [ "$t" -gt 0 ] && echo "  torch:   $(($(us_of torch_total_ns) / t)) us on average from \"held long enough\" to the LED switching"
+  return 0
+}
+
+show() {
+  if ! loaded; then
+    echo "driver:  not loaded"
+    [ -e "$D/loading" ] && echo "         the phone restarted while it was loading, so it stays off; \"keymap start\" tries again"
+  elif [ "$(stat_of enabled)" = 1 ]; then echo "driver:  on"
+  else echo "driver:  loaded, switched off"; fi
+  loaded && [ "$(stat_of listener)" = 0 ] && echo "helper:  NOT running, \"run\" binds act as normal buttons"
+  grep -E '^[[:space:]]*(vol|hold_ms|double_ms|vibrate_ms|torch)' "$CONF"
+}
+
+ask() { printf '%s' "$1"; read -r R || exit 0; }
+
+menu() {
+  while :; do
+    echo; show; echo
+    echo "1) change a bind   2) on/off   3) hold time   4) compare with Button Mapper   q) quit"
+    ask "> "
+    case $R in
+      1)
+        ask "key (1 = volume up, 2 = volume down): "
+        case $R in 1) k=volup ;; 2) k=voldown ;; *) continue ;; esac
+        ask "gesture (1 = hold, 2 = double tap, 3 = tap): "
+        case $R in 1) g=hold ;; 2) g=double ;; 3) g=tap ;; *) continue ;; esac
+        ask "when (1 = screen on, 2 = screen off, 3 = always): "
+        case $R in 1) w=on ;; 2) w=off ;; 3) w=any ;; *) continue ;; esac
+        echo "action: torch, none, default, key NAME, run COMMAND (as root), termux COMMAND"
+        ask "> "
+        bind "$k" "$g" "$w" "$R" && echo "saved" ;;
+      2) if [ "$(cat "$D/active/enabled")" = 1 ]; then set_line enabled no
+         else set_line enabled yes; fi ;;
+      3) ask "hold time in ms: "; set_line hold_ms "$R" ;;
+      4) compare ;;
+      q) return ;;
+    esac
+  done
+}
+
+# bind KEY GESTURE WHEN ACTION: replaces every older line for the same gesture
+# that would overlap
+bind() {
+  case $1 in volup|voldown) ;; *) echo "key must be volup or voldown" >&2; return 1 ;; esac
+  case $2 in tap|double|hold) ;; *) echo "gesture must be tap, double or hold" >&2; return 1 ;; esac
+  case $3 in
+    any) drop="$1.$2 $1.$2.on $1.$2.off $1.$2.any" ;;
+    on) drop="$1.$2 $1.$2.on" ;;
+    off) drop="$1.$2.off" ;;
+    *) echo "when must be on, off or any" >&2; return 1 ;;
+  esac
+  : > "$D/edit"
+  while IFS= read -r line || [ -n "$line" ]; do
+    trim "${line%%=*}"
+    case " $drop " in
+      *" $T "*) case $line in *=*) [ -n "$T" ] && continue ;; esac ;;
+    esac
+    # A narrower bind must come after an ".any" line: later lines win.
+    printf '%s\n' "$line" >> "$D/edit"
+  done < "$CONF"
+  case $3 in on) s= ;; *) s=.$3 ;; esac
+  if [ "$4" != default ] || [ "$3" != any ]; then
+    printf '%s\n' "$1.$2$s = $4" >> "$D/edit"
+  fi
+  install_conf "$D/edit"
+}
+
+[ "$(id -u)" = 0 ] || die "run this as root (su)"
+mkdir -p "$D/scripts"
+chmod 700 "$D"
+[ -e "$CONF" ] || cp "$MOD/keymap.conf" "$CONF"
+
+case ${1:-menu} in
+  menu) menu ;;
+  show|status) show ;;
+  get) cat "$CONF" ;;
+  save) cat > "$D/edit" && install_conf "$D/edit" ;;
+  apply) use "$CONF" && echo "applied" ;;
+  edit) vi "$CONF" && use "$CONF" && echo "applied" ;;
+  bind)
+    [ $# -ge 5 ] || die "usage: keymap bind volup|voldown tap|double|hold on|off|any ACTION..."
+    k=$2 g=$3 w=$4; shift 4
+    bind "$k" "$g" "$w" "$*" ;;
+  set) [ $# -ge 3 ] || die "usage: keymap set NAME VALUE"
+    k=$2; shift 2; set_line "$k" "$*" ;;
+  on) set_line enabled yes ;;
+  off) set_line enabled no ;;
+  start) rm -f "$D/loading"; start ;;
+  boot) start ;;
+  stop) stop ;;
+  restart) stop; start ;;
+  stats) loaded || die "not loaded"; cat "$STATS" ;;
+  compare) compare "$2" ;;
+  *) cat <<'H'
+keymap                 menu
+keymap show            current binds
+keymap bind volup hold any torch
+keymap bind voldown double on key play_pause
+keymap bind voldown hold on run sh /data/adb/keymap/scripts/my.sh    as root
+keymap bind voldown double on termux ~/my.sh                         inside Termux
+keymap set hold_ms 350
+keymap on | off        switch remapping on or off
+keymap edit | apply    edit the config file / use it after editing it elsewhere
+keymap compare [APP]   CPU and memory, next to another app (default: Button Mapper)
+keymap stats           raw driver counters
+keymap start | stop    load or unload the driver
+config: /data/adb/keymap/keymap.conf
+H
+  ;;
+esac

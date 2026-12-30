@@ -1,0 +1,241 @@
+<!DOCTYPE html>
+<!-- SPDX-License-Identifier: GPL-2.0 -->
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>KM2</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #f4f4f1; --card: #ffffff; --text: #1b1c1a; --dim: #60635d; --line: #dcddd7;
+    --accent: #9a5b00; --on-accent: #ffffff; --bad: #a8261c;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #121311; --card: #1d1f1c; --text: #e9eae5; --dim: #a2a59d; --line: #343731;
+            --accent: #ffb74a; --on-accent: #2a1800; --bad: #ff8f84; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 16px/1.45 system-ui, sans-serif;
+         padding: calc(16px + env(safe-area-inset-top)) 16px 104px; }
+  main { max-width: 620px; margin: 0 auto; display: grid; gap: 16px; }
+  h1 { font-size: 26px; margin: 8px 0 0; }
+  h2 { font-size: 18px; margin: 0; }
+  section { background: var(--card); border-radius: 16px; padding: 16px; display: grid; gap: 12px; }
+  .row { display: flex; gap: 12px; align-items: center; justify-content: space-between; }
+  .dim { color: var(--dim); font-size: 14px; margin: 0; }
+  .bind { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; border-top: 1px solid var(--line); padding-top: 12px; }
+  .wide { grid-column: 1 / -1; }
+  select, input, textarea, button { font: inherit; color: inherit; min-height: 44px; border-radius: 10px; }
+  select, input, textarea { width: 100%; background: var(--bg); border: 1px solid var(--line); padding: 8px 10px; }
+  textarea { font-family: ui-monospace, monospace; font-size: 14px; resize: vertical; }
+  button { border: 1px solid var(--line); background: transparent; padding: 8px 16px; }
+  button.main { background: var(--accent); color: var(--on-accent); border-color: var(--accent); font-weight: 600; }
+  button.text { border: 0; color: var(--accent); padding: 8px 0; text-align: left; }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  label { display: grid; gap: 4px; font-size: 14px; color: var(--dim); }
+  label select, label input { font-size: 16px; color: var(--text); }
+  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  .switch { width: 56px; height: 32px; min-height: 32px; flex: none; border-radius: 16px; position: relative; padding: 0; background: var(--line); }
+  .switch::after { content: ""; position: absolute; top: 3px; left: 3px; width: 24px; height: 24px; border-radius: 50%; background: var(--card); transition: left .15s; }
+  .switch[aria-checked=true] { background: var(--accent); border-color: var(--accent); }
+  .switch[aria-checked=true]::after { left: 27px; }
+  pre { margin: 0; white-space: pre-wrap; font: 13px/1.5 ui-monospace, monospace; }
+  footer { position: fixed; inset: auto 0 0; background: var(--card); border-top: 1px solid var(--line);
+           padding: 12px 16px calc(12px + env(safe-area-inset-bottom)); }
+  footer div { max-width: 620px; margin: 0 auto; }
+  #msg { font-size: 14px; } #msg.bad { color: var(--bad); }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<main>
+  <h1>KM2</h1>
+
+  <section>
+    <div class="row">
+      <div><h2 id="state">Loading…</h2><p class="dim" id="hint"></p></div>
+      <button class="switch" id="power" role="switch" aria-checked="false" aria-label="Remapping" hidden></button>
+      <button id="start" hidden>Start</button>
+    </div>
+  </section>
+
+  <section id="volup"><h2>Volume up</h2></section>
+  <section id="voldown"><h2>Volume down</h2></section>
+
+  <section>
+    <h2>Settings</h2>
+    <div class="grid">
+      <label>Hold time (ms)<input id="hold_ms" type="number" inputmode="numeric" min="100" max="3000"></label>
+      <label>Double-tap gap (ms)<input id="double_ms" type="number" inputmode="numeric" min="100" max="1000"></label>
+      <label>Vibration (ms, 0 = off)<input id="vibrate_ms" type="number" inputmode="numeric" min="0" max="500"></label>
+      <label>Torch LEDs (0–255 each)<input id="torch" placeholder="50 200"></label>
+    </div>
+  </section>
+
+  <section>
+    <div class="row"><h2>CPU and memory use</h2><button id="compare">Measure</button></div>
+    <pre id="result" hidden></pre>
+  </section>
+</main>
+<footer><div class="row"><span id="msg" role="status"></span><button class="main" id="save" disabled>Save</button></div></footer>
+
+<script>
+const KM = 'sh /data/adb/modules/keymap/keymap ';
+const $ = id => document.getElementById(id);
+const GESTURES = [['hold', 'Hold'], ['double', 'Double tap'], ['tap', 'Tap']];
+const WHEN = [['on', 'Screen on'], ['off', 'Screen off'], ['any', 'Always']];
+const ACTIONS = [['torch', 'Torch on/off'], ['key', 'Press another key'], ['run', 'Run a command as root'], ['termux', 'Run in Termux'],
+                 ['none', 'Do nothing'], ['default', 'Normal button']];
+const KEYS = ['play_pause', 'next', 'previous', 'stop', 'mute', 'home', 'back', 'recents', 'camera', 'search',
+              'screenshot', 'sleep', 'wake', 'brightness_up', 'brightness_down', 'volume_up', 'volume_down',
+              'voice_assist', 'assist'].map(k => [k, k.replace('_', ' ')]);
+const SETTINGS = ['hold_ms', 'double_ms', 'vibrate_ms', 'torch'];
+const BIND = /^\s*(volup|voldown)\.(tap|double|hold)(?:\.(on|off|any))?\s*=\s*(.*?)\s*$/;
+const SETTING = /^\s*(\w+)\s*=\s*(.*?)\s*$/;
+let file = '', binds = [], seq = 0;
+
+function sh(cmd) {
+  return new Promise(done => {
+    const cb = 'km_cb_' + seq++;
+    window[cb] = (code, out, err) => { delete window[cb]; done({ code, out: out || '', err: err || '' }); };
+    window.ksu.exec(cmd, '{}', cb);
+  });
+}
+function say(text, bad) { $('msg').textContent = text; $('msg').className = bad ? 'bad' : ''; }
+function changed() { $('save').disabled = false; say('Not saved yet'); }
+
+function pick(options, value, label, onchange) {
+  const s = document.createElement('select');
+  s.setAttribute('aria-label', label);
+  for (const [v, t] of options) s.add(new Option(t, v, false, v === value));
+  s.onchange = () => { onchange(s.value); changed(); };
+  return s;
+}
+
+function draw() {
+  for (const key of ['volup', 'voldown']) {
+    const box = $(key);
+    box.querySelectorAll('.bind, .add, .dim').forEach(e => e.remove());
+    const mine = binds.filter(b => b.key === key);
+    if (!mine.length) {
+      const p = document.createElement('p');
+      p.className = 'dim'; p.textContent = 'Works as a normal button.';
+      box.append(p);
+    }
+    for (const b of mine) {
+      const div = document.createElement('div');
+      div.className = 'bind';
+      div.append(pick(GESTURES, b.gesture, 'Gesture', v => b.gesture = v),
+                 pick(WHEN, b.when, 'When', v => b.when = v));
+      const action = pick(ACTIONS, b.action, 'Action', v => {
+        b.action = v; b.arg = v === 'key' ? 'play_pause' : ''; draw();
+      });
+      action.className = 'wide';
+      div.append(action);
+      if (b.action === 'key') {
+        const s = pick(KEYS, b.arg, 'Key to press', v => b.arg = v);
+        s.className = 'wide'; div.append(s);
+      } else if (b.action === 'run' || b.action === 'termux') {
+        const t = document.createElement('textarea');
+        t.className = 'wide'; t.rows = 3; t.value = b.arg; t.placeholder = b.action === 'run' ? 'sh /data/adb/keymap/scripts/my.sh' : '~/my.sh';
+        t.setAttribute('aria-label', 'Command'); t.spellcheck = false; t.autocapitalize = 'off';
+        t.oninput = () => { b.arg = t.value; changed(); };
+        div.append(t);
+      }
+      const del = document.createElement('button');
+      del.className = 'text'; del.textContent = 'Remove';
+      del.onclick = () => { binds.splice(binds.indexOf(b), 1); draw(); changed(); };
+      div.append(del);
+      box.append(div);
+    }
+    const add = document.createElement('button');
+    add.className = 'add'; add.textContent = 'Add a bind';
+    add.onclick = () => {
+      const free = GESTURES.find(([g]) => !mine.some(b => b.gesture === g)) || GESTURES[0];
+      binds.push({ key, gesture: free[0], when: 'on', action: 'torch', arg: '' }); draw(); changed();
+    };
+    box.append(add);
+  }
+}
+
+function parse(text) {
+  file = text; binds = [];
+  for (const line of text.split('\n')) {
+    let m = line.match(BIND);
+    if (m) {
+      const [, action, arg] = m[4].match(/^(\S*)\s*(.*)$/);
+      binds.push({ key: m[1], gesture: m[2], when: m[3] || 'on', action, arg });
+    } else if ((m = line.match(SETTING)) && SETTINGS.includes(m[1])) {
+      $(m[1]).value = m[2];
+    }
+  }
+  draw();
+}
+
+// Comments and anything unknown stay where they are.
+function build() {
+  const lines = binds.map(b => {
+    const arg = b.arg.replace(/\s*\n\s*/g, ' ').trim();
+    return `${b.key}.${b.gesture}${b.when === 'on' ? '' : '.' + b.when} = ${b.action}${arg ? ' ' + arg : ''}`;
+  });
+  const out = [], seen = new Set();
+  let placed = false;
+  for (const line of file.replace(/\n+$/, '').split('\n')) {
+    const m = line.match(SETTING);
+    if (BIND.test(line)) {
+      if (!placed) out.push(...lines);
+      placed = true;
+    } else if (m && SETTINGS.includes(m[1])) {
+      if (!seen.has(m[1])) out.push(`${m[1]} = ${$(m[1]).value.trim()}`);
+      seen.add(m[1]);
+    } else out.push(line);
+  }
+  if (!placed) out.push(...lines);
+  for (const s of SETTINGS) if (!seen.has(s) && $(s).value.trim()) out.push(`${s} = ${$(s).value.trim()}`);
+  return out.join('\n') + '\n';
+}
+
+async function status() {
+  const r = await sh(KM + 'show');
+  const off = /driver:\s+not loaded/.test(r.out), on = /driver:\s+on/.test(r.out);
+  $('state').textContent = off ? 'Not running' : on ? 'On' : 'Off';
+  $('hint').textContent = off
+    ? (/restarted while/.test(r.out) ? 'The phone restarted while it was loading, so it stayed off.' : 'The driver is not loaded.')
+    : /NOT running/.test(r.out) ? 'The helper stopped, so commands and vibration do not work.'
+    : on ? 'Volume keys are remapped in the kernel.' : 'Buttons go straight to Android.';
+  $('power').hidden = off; $('start').hidden = !off;
+  $('power').setAttribute('aria-checked', on);
+}
+async function load() { parse((await sh(KM + 'get')).out); $('save').disabled = true; await status(); }
+
+$('save').onclick = async () => {
+  $('save').disabled = true;
+  const text = build();
+  const b64 = btoa(String.fromCharCode(...new TextEncoder().encode(text)));
+  const r = await sh(`echo ${b64} | base64 -d | ${KM}save 2>&1`);
+  if (r.code) { say(r.out.trim() || r.err.trim() || 'Could not save', true); $('save').disabled = false; return; }
+  const note = r.out.trim();
+  file = text; say(note ? 'Saved. ' + note : 'Saved and active', note); status();
+};
+$('power').onclick = async () => {
+  const on = $('power').getAttribute('aria-checked') === 'true';
+  const r = await sh(`${KM}${on ? 'off' : 'on'} 2>&1`);
+  if (r.code) say(r.out.trim(), true);
+  file = (await sh(KM + 'get')).out;
+  status();
+};
+$('start').onclick = async () => {
+  say('Starting…');
+  const r = await sh(KM + 'start 2>&1');
+  say(r.out.trim() || 'Started', r.code); status();
+};
+$('compare').onclick = async () => {
+  $('result').hidden = false; $('result').textContent = 'Measuring…';
+  $('result').textContent = (await sh(KM + 'compare 2>&1')).out.trim();
+};
+SETTINGS.forEach(s => $(s).oninput = changed);
+if (window.ksu) load(); else { $('state').textContent = 'Open this from KernelSU'; draw(); }
+</script>
+</body>
+</html>

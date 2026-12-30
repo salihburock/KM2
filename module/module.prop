@@ -1,0 +1,6 @@
+id=keymap
+name=KM2
+version=v1.0
+versionCode=1
+author=salihburock
+description=Volume key remapper running inside the kernel. Open the WebUI, run "keymap" in a root shell, or edit /data/adb/keymap/keymap.conf and run "keymap apply".

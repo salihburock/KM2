@@ -1,0 +1,82 @@
+#!/bin/busybox ash
+# SPDX-License-Identifier: GPL-2.0
+# First process in the emulator, started by run.sh with part=N.
+/bin/busybox mount -t proc proc /proc
+/bin/busybox mount -t sysfs sys /sys
+/bin/busybox mount -t devtmpfs dev /dev
+exec >/dev/ttyAMA0 2>&1 </dev/null
+/bin/busybox --install -s /bin
+export PATH=/bin
+echo "BOOTED $(uname -r)"
+echo 1 > /proc/sys/kernel/panic_on_oops
+dmesg -c > /dev/null	# only the driver's own messages matter below
+PART=$(sed 's/.*part=\([0-9]\).*/\1/' /proc/cmdline)
+M=/data/adb/modules/keymap D=/data/adb/keymap
+mkdir -p $D
+echo "allow_virtual=1 buttons=test-up,test-down" > $D/driver.params
+ok() { if [ "$2" = "$3" ]; then echo "PASS  $1"; else echo "FAIL  $1: \"$2\", wanted \"$3\""; fi; }
+count() { wc -l < "$1" 2>/dev/null || echo 0; }
+
+case $PART in
+4)
+  sh $M/keymap start; ok "start" $? 0
+  sh $M/keymap bind voldown hold on run 'echo ran >> /tmp/ran; sleep 1'; ok "bind" $? 0
+  sleep 1; sh $M/keymap show
+  /kmpress 114 500; sleep 1
+  ok "run bind" "$(cat /tmp/ran)" ran
+  ok "vibration" "$(cat /tmp/vib)" "vibrator_manager synced -f oneshot 15"
+  /kmpress 114 500; sleep 1.5; /kmpress 114 500; sleep 1.5
+  ok "three presses, three runs" "$(count /tmp/ran)" 3
+  ok "helper alive, no zombies" "$(pidof keymapd | wc -w) $(ps -o stat | grep -c Z)" "1 0"
+  printf "screen 3" > /dev/keymap; /kmpress 114 500; sleep 1
+  ok "always-on display: 'on' bind not run" "$(count /tmp/ran)" 3
+  printf "screen 2" > /dev/keymap
+  sh $M/keymap set hold_ms 5 2>/dev/null; ok "bad setting refused" $? 1
+  sh $M/keymap bind voldown hold on fire 2>/dev/null; ok "bad action refused" $? 1
+  /kmpress 114 500; sleep 1; ok "old config still works after that" "$(count /tmp/ran)" 4
+  sh $M/keymap bind voldown hold on run 'sh /sdcard/x.sh' 2>&1 | grep -q "any app"; ok "/sdcard script: warning" $? 0
+  sh $M/keymap bind voldown hold on run "sh $D/scripts/x.sh" > /tmp/w 2>&1; ok "own script: no warning" "$(cat /tmp/w)" ""
+  echo 'echo script >> /tmp/ran2' > $D/scripts/x.sh; /kmpress 114 500; sleep 1; ok "own script runs" "$(cat /tmp/ran2)" script
+  for i in 1 2 3 4; do sh $M/keymap set hold_ms 40$i; done
+  ok "old command files are cleaned up" "$(ls $D/active/run | wc -l)" 2
+  ok "files closed to others" "$(find $D -mindepth 1 -perm +077 ! -name driver.params ! -name daemon.pid ! -path "*/scripts/*" | wc -l) $(stat -c %a $D)" "0 700"
+  sh $M/keymap compare
+  sh $M/keymap restart; ok "restart" $? 0; sh $M/keymap show | head -2
+  sh $M/keymap stop; ok "stop" $? 0
+  ok "nothing left behind" "$(lsmod | grep -c keymap) $(ps | grep -c '[k]eymapd')" "0 0"
+  sh $M/uninstall.sh; ok "uninstall keeps own scripts" "$(find $D -type f)" $D/scripts/x.sh
+  ;;
+7)
+  # Change binds back and forth while volume up is being tapped. Volume down
+  # is never pressed, so its command must never run.
+  sh $M/keymap start
+  A='double_ms = 100
+volup.tap = run echo up >> /tmp/up
+voldown.tap = run echo down >> /tmp/down'
+  B='double_ms = 100
+voldown.tap = run echo down >> /tmp/down
+volup.tap = run echo up >> /tmp/up'
+  echo "$A" | sh $M/keymap save
+  /kmpress 115 4 1500 11 & p=$!
+  n=0
+  while kill -0 $p 2>/dev/null; do
+    echo "$B" | sh $M/keymap save; echo "$A" | sh $M/keymap save; n=$((n + 2))
+  done
+  sleep 2
+  echo "      $n changes during 1500 taps, $(count /tmp/up) right commands, $(count /tmp/down) wrong"
+  ok "binds changed while tapping: never a wrong command" "$(count /tmp/down)" 0
+  [ "$(count /tmp/up)" -gt 500 ] && [ $n -gt 20 ]; ok "  ... and really tested" $? 0
+  sh $M/keymap stop
+  ;;
+6)
+  /kmtest 6
+  dmesg | grep "keymap: "
+  ok "the board's own gpio-keys is used" "$(dmesg | grep -c 'keymap: watching gpio-keys')" 1
+  ok "both impostors ignored" "$(dmesg | grep -c 'keymap: ignoring')" 2
+  ;;
+*) /kmtest $PART ;;
+esac
+dmesg | grep -iE "BUG|WARN|lockdep|deadlock|KASAN|sleeping function|inconsistent|circular|Call trace" | grep -v "Kernel command" | tail -20
+grep debug_locks: /proc/lockdep_stats 2>/dev/null
+echo ALLDONE
+echo b > /proc/sysrq-trigger; sleep 5
